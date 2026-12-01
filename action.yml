@@ -29,6 +29,21 @@ inputs:
   version:
     description: flow-deploy version (tag) to install — "latest" or "vX.Y.Z"
     default: latest
+  cf-access-hostname:
+    description: >-
+      Reach the hosts' sshd through Cloudflare Access at this hostname (a
+      tunnel route to sshd behind an Access app) instead of their public SSH
+      port. Every host in the deploy goes through it, so it suits one host.
+    default: ""
+  cf-access-client-id:
+    description: Access service token's client ID (pass a secret)
+    default: ""
+  cf-access-client-secret:
+    description: Access service token's client secret (pass a secret)
+    default: ""
+  cloudflared-version:
+    description: cloudflared release to install for cf-access-hostname
+    default: "2026.11.1"
 
 runs:
   using: composite
@@ -47,6 +62,38 @@ runs:
         chmod +x /usr/local/bin/flow-deploy
         flow-deploy --version
 
+    # A wrapper around `cloudflared access ssh`, which presents the service
+    # token to Access. The token sits in this 0700 file, not in the job's
+    # environment or on a command line. The hosts are pointed at it once
+    # they're known (below).
+    - name: Route SSH through Cloudflare Access
+      if: inputs.cf-access-hostname != ''
+      shell: bash
+      env:
+        CF_HOSTNAME: ${{ inputs.cf-access-hostname }}
+        CF_CLIENT_ID: ${{ inputs.cf-access-client-id }}
+        CF_CLIENT_SECRET: ${{ inputs.cf-access-client-secret }}
+        CLOUDFLARED_VERSION: ${{ inputs.cloudflared-version }}
+      run: |
+        if [ -z "$CF_CLIENT_ID" ] || [ -z "$CF_CLIENT_SECRET" ]; then
+          echo "::error::cf-access-hostname needs cf-access-client-id and cf-access-client-secret"
+          exit 1
+        fi
+        curl -fsSL -o /usr/local/bin/cloudflared \
+          "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-amd64"
+        chmod +x /usr/local/bin/cloudflared
+        cloudflared --version
+
+        mkdir -p ~/.ssh && chmod 700 ~/.ssh
+        umask 077
+        {
+          echo '#!/bin/sh'
+          printf 'export TUNNEL_SERVICE_TOKEN_ID=%q\n' "$CF_CLIENT_ID"
+          printf 'export TUNNEL_SERVICE_TOKEN_SECRET=%q\n' "$CF_CLIENT_SECRET"
+          printf 'exec cloudflared access ssh --hostname %q\n' "$CF_HOSTNAME"
+        } > ~/.ssh/cf-access-proxy
+        chmod 700 ~/.ssh/cf-access-proxy
+
     - name: Setup SSH agent
       uses: webfactory/ssh-agent@v0.9.0
       with:
@@ -64,6 +111,20 @@ runs:
         touch .env
         hosts=$(flow-deploy config)
         echo "hosts=$hosts" >> "$GITHUB_OUTPUT"
+
+    # Only the deploy hosts go through Access; github.com and anything else
+    # the job ssh-es to stays direct.
+    - name: Point the deploy hosts at Cloudflare Access
+      if: inputs.cf-access-hostname != ''
+      shell: bash
+      env:
+        HOSTS_JSON: ${{ steps.discover.outputs.hosts }}
+      run: |
+        umask 077
+        for host in $(echo "$HOSTS_JSON" | jq -r '.[].host' | sort -u); do
+          printf 'Host %s\n  ProxyCommand %s\n' "$host" ~/.ssh/cf-access-proxy >> ~/.ssh/config
+          echo "$host -> Cloudflare Access"
+        done
 
     - name: Upgrade flow-deploy on hosts
       if: inputs.upgrade == 'true'
