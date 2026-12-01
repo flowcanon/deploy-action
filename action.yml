@@ -152,10 +152,24 @@ runs:
           upgraded+=("$host_key")
 
           echo "::group::Upgrade $host_key"
-          ssh -o StrictHostKeyChecking=no "${port_args[@]}" "$host_key" "flow-deploy upgrade"
+          # </dev/null: otherwise ssh reads the rest of the host list.
+          ssh -o StrictHostKeyChecking=no "${port_args[@]}" "$host_key" "flow-deploy upgrade" </dev/null
           echo "::endgroup::"
         done
 
+    # With a registry token, each deploy logs in to a docker config of its
+    # own (a temp dir on the host, removed when the deploy ends) rather than
+    # the deploy user's ~/.docker/config.json. Two repos deploying to one
+    # host at once would otherwise share that file: one's logout, or its
+    # login with a token that can't pull the other's images, breaks the
+    # other's pulls mid-deploy. The temp dir starts as a copy of the user's
+    # config.json (other registries' logins, the current context) and links
+    # the rest of ~/.docker (cli-plugins, contexts). A config that keeps
+    # logins in a credential helper isn't copied, since the login would
+    # write to that shared store; only its current context is kept. (On a
+    # host with a docker-credential-pass or -secretservice helper installed,
+    # docker picks it on its own and the login isn't isolated, as before.)
+    # The script runs in the deploy user's login shell: sh, bash or zsh.
     - name: Deploy to hosts
       shell: bash
       env:
@@ -163,7 +177,23 @@ runs:
         HOSTS_JSON: ${{ steps.discover.outputs.hosts }}
         SSH_PORT_INPUT: ${{ inputs.ssh-port }}
         REGISTRY_TOKEN: ${{ inputs.registry-token }}
+        REGISTRY_USER: ${{ github.actor }}
       run: |
+        login='d=$(mktemp -d) && trap '\''rm -rf "$d"'\'' EXIT &&
+          if [ -d "$HOME/.docker" ]; then
+            find "$HOME/.docker" -mindepth 1 -maxdepth 1 ! -name config.json -exec ln -s {} "$d/" \;
+          fi &&
+          c="$HOME/.docker/config.json" &&
+          if [ ! -f "$c" ]; then :
+          elif ! grep -q -e credsStore -e credHelpers "$c"; then cp "$c" "$d/"
+          else
+            ctx=$(grep -o "\"currentContext\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" "$c");
+            if [ -n "$ctx" ]; then printf "{%s}\n" "$ctx" >"$d/config.json"; fi
+          fi &&
+          export DOCKER_CONFIG="$d" &&
+          { docker login ghcr.io -u '"$(printf %q "$REGISTRY_USER")"' --password-stdin >/dev/null ||
+            echo "::warning::docker login to ghcr.io failed" >&2; } &&'
+
         echo "$HOSTS_JSON" | jq -c '.[]' | while read -r group; do
           host=$(echo "$group" | jq -r '.host')
           user=$(echo "$group" | jq -r '.user')
@@ -176,19 +206,22 @@ runs:
             port_args=(-p "$port")
           fi
 
+          # Quoted for the remote shell, but a leading ~ still expands there.
+          case "$dir" in
+            "~") qdir="~" ;;
+            "~/"*) qdir="~/$(printf %q "${dir#\~/}")" ;;
+            *) qdir=$(printf %q "$dir") ;;
+          esac
+          deploy="cd $qdir && flow-deploy deploy --tag $(printf %q "$DEPLOY_TAG")"
+
           echo "::group::Deploy to $user@$host:$dir"
-
+          # The token goes in on stdin, never on a command line. Either way
+          # ssh doesn't read the rest of the host list.
           if [ -n "$REGISTRY_TOKEN" ]; then
-            echo "$REGISTRY_TOKEN" | ssh -o StrictHostKeyChecking=no "${port_args[@]}" "$user@$host" \
-              "docker login ghcr.io -u ${{ github.actor }} --password-stdin 2>/dev/null"
-          fi
-
-          ssh -o StrictHostKeyChecking=no "${port_args[@]}" "$user@$host" \
-            "cd $dir && flow-deploy deploy --tag $DEPLOY_TAG"
-
-          if [ -n "$REGISTRY_TOKEN" ]; then
-            ssh -o StrictHostKeyChecking=no "${port_args[@]}" "$user@$host" \
-              "docker logout ghcr.io 2>/dev/null"
+            printf '%s\n' "$REGISTRY_TOKEN" |
+              ssh -o StrictHostKeyChecking=no "${port_args[@]}" "$user@$host" "$login $deploy"
+          else
+            ssh -o StrictHostKeyChecking=no "${port_args[@]}" "$user@$host" "$deploy" </dev/null
           fi
           echo "::endgroup::"
         done
