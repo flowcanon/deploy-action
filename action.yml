@@ -121,10 +121,14 @@ runs:
         HOSTS_JSON: ${{ steps.discover.outputs.hosts }}
       run: |
         umask 077
-        for host in $(echo "$HOSTS_JSON" | jq -r '.[].host' | sort -u); do
-          printf 'Host %s\n  ProxyCommand %s\n' "$host" ~/.ssh/cf-access-proxy >> ~/.ssh/config
-          echo "$host -> Cloudflare Access"
-        done
+        {
+          echo '# >>> deploy-action cf-access'
+          for host in $(echo "$HOSTS_JSON" | jq -r '.[].host' | sort -u); do
+            printf 'Host %s\n  ProxyCommand %s\n' "$host" ~/.ssh/cf-access-proxy
+            echo "$host -> Cloudflare Access" >&2
+          done
+          echo '# <<< deploy-action cf-access'
+        } >> ~/.ssh/config
 
     - name: Upgrade flow-deploy on hosts
       if: inputs.upgrade == 'true'
@@ -192,3 +196,15 @@ runs:
           fi
           echo "::endgroup::"
         done
+
+    # Undo the Access routing, so a later run in the same job (or a later job
+    # on a self-hosted runner) without cf-access-hostname goes direct, and the
+    # token doesn't outlive the deploy.
+    - name: Remove the Cloudflare Access routing
+      if: always() && inputs.cf-access-hostname != ''
+      shell: bash
+      run: |
+        rm -f ~/.ssh/cf-access-proxy
+        if [ -f ~/.ssh/config ]; then
+          sed -i '/^# >>> deploy-action cf-access$/,/^# <<< deploy-action cf-access$/d' ~/.ssh/config
+        fi
